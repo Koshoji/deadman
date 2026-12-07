@@ -93,7 +93,7 @@ class PingResult:
 class PingTarget:
 
     def __init__(self, name, address, osname, relay = None, source = None,
-                 tcp = None):
+                 tcp = None, http = None):
 
         self.name = name
         self.addr = address
@@ -107,9 +107,11 @@ class PingTarget:
         self.avg = 0 # average of all RTT
         self.snt = 0 # number of sent ping
         self.ttl = 0 # last ttl
+        self.http = http
+        self.dispaddr = http if http else address # shown in ADDRESS column
         self.result = []
         self.ping = Ping(self.addr, osname, relay = relay, source = source,
-                         tcp = tcp)
+                         tcp = tcp, http = http)
 
         return
 
@@ -119,6 +121,8 @@ class PingTarget:
             s.append(str(self.relay))
         if self.source:
             s.append(self.source)
+        if self.http:
+            s.append(self.http)
         return ':'.join(s)
 
     def __eq__(self, other):
@@ -199,7 +203,7 @@ SEPARATOR = Separator()
 class Ping:
 
     def __init__(self, addr, osname, timeout = 1.0,
-                 relay = None, source = None, tcp = None):
+                 relay = None, source = None, tcp = None, http = None):
 
         self.addr = addr
         self.osname = osname
@@ -207,6 +211,7 @@ class Ping:
         self.source = source
         self.timeout = timeout
         self.tcp = tcp
+        self.http = http
 
         self.ipversion = whichipversion(self.addr)
         if not self.ipversion:
@@ -221,6 +226,10 @@ class Ping:
         ## tcp-ping
         if self.tcp:
             return self.sendHPing()
+
+        ## http-ping
+        if self.http:
+            return await self.async_send_http_ping()
 
         # Build 'ping' command arguments
         cmd = []
@@ -352,6 +361,36 @@ class Ping:
             res.ttl = -1
         if not rttm:
             res.sucess = False
+            res.errcode = PING_FAILED
+
+        return res
+
+    async def async_send_http_ping(self):
+        # Measure the time until the whole HTTP response is received,
+        # like httping. Any HTTP response (incl. 4xx/5xx) is success.
+        cmd = ["curl", "-s", "-o", "/dev/null",
+               "-w", "%{http_code} %{time_total}",
+               "--max-time", str(self.timeout)]
+
+        if self.source:
+            cmd += ["--interface", self.source]
+
+        cmd += [self.http]
+
+        proc = await asyncio.create_subprocess_exec(*cmd,
+                                                    stderr = DEVNULL,
+                                                    stdout = PIPE)
+        (out, err) = await proc.communicate()
+
+        res = PingResult()
+        m = re.fullmatch(r'(\d{3}) (\d+[.,]?\d*)', out.decode("utf-8").strip())
+        if m and m.group(1) != "000":
+            res.success = True
+            res.errcode = PING_SUCCESS
+            res.rtt = float(m.group(2).replace(",", ".")) * 1000.0
+            res.ttl = -1
+        else:
+            res.success = False
             res.errcode = PING_FAILED
 
         return res
@@ -513,7 +552,7 @@ class CursesCtrl():
         alen = len("ADDRESS ")
         for target in targets:
             if target == SEPARATOR: continue
-            if alen < len(target.addr): alen = len(target.addr)
+            if alen < len(target.dispaddr): alen = len(target.dispaddr)
         if alen > MAX_ADDRESS_LENGTH: alen = MAX_ADDRESS_LENGTH
         else: alen += 5
 
@@ -636,7 +675,7 @@ class CursesCtrl():
         self.waddstr(linenum, self.start_hostname,
                      target.name[0:self.length_hostname], line_color)
         self.waddstr(linenum, self.start_address,
-                     target.addr[0:self.length_address], line_color)
+                     target.dispaddr[0:self.length_address], line_color)
 
         self.waddstr(linenum, self.ref_start, values_str, line_color)
 
@@ -716,14 +755,15 @@ class Deadman:
         newtargets = []
         self.targetlist = self.gettargetlist(self.configfile)
 
-        for name, addr, relay, source, tcp in self.targetlist:
+        for name, addr, relay, source, tcp, http in self.targetlist:
             osname = relay.get('os', OSNAME)
 
             if re.fullmatch(r'-+', name):
                 pt = SEPARATOR
             else:
                 pt = PingTarget(name, addr, osname,
-                                relay = relay, source = source, tcp = tcp)
+                                relay = relay, source = source, tcp = tcp,
+                                http = http)
             idx = -1
             if pt in self.targets:
                 idx = self.targets.index(pt)
@@ -865,9 +905,10 @@ class Deadman:
             addr = ss.pop(0) if ss else None
             source = None
             tcp = None
+            http = None
             relay = {}
             for s in ss:
-                key, value = s.split("=")
+                key, value = s.split("=", 1)
                 if key in ("os", "relay", "via", "community",
                            "netns", "user", "key", "method",
                            "username", "password", "verify"):
@@ -876,8 +917,10 @@ class Deadman:
                     source = value
                 elif key == "tcp":
                     tcp = value
+                elif key == "http":
+                    http = value
 
-            targetlist.append([name, addr, relay, source, tcp])
+            targetlist.append([name, addr, relay, source, tcp, http])
 
         configfile.close()
 
