@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import socket
+import ssl
 import curses
 import locale
 import datetime
@@ -22,6 +23,8 @@ import concurrent.futures
 from subprocess import DEVNULL, PIPE, getoutput, getstatusoutput
 import _thread
 from shutil import which
+from urllib.parse import urlsplit
+import http.client as httpclient
 
 
 TITLE_PROGNAME = "Dead Man"
@@ -82,18 +85,19 @@ BLINK_ARROW = False
 class PingResult:
 
     def __init__(self, success = False, errcode = PING_FAILED,
-                 rtt = 0.0, ttl = 0):
+                 rtt = 0.0, ttl = 0, reconnected = False):
         self.success = success
         self.errcode = errcode
         self.rtt = rtt
         self.ttl = ttl
+        self.reconnected = reconnected # http keepalive had to reconnect
         return
     
 
 class PingTarget:
 
     def __init__(self, name, address, osname, relay = None, source = None,
-                 tcp = None, http = None):
+                 tcp = None, http = None, keepalive = False):
 
         self.name = name
         self.addr = address
@@ -108,10 +112,11 @@ class PingTarget:
         self.snt = 0 # number of sent ping
         self.ttl = 0 # last ttl
         self.http = http
+        self.keepalive = keepalive
         self.dispaddr = http if http else address # shown in ADDRESS column
         self.result = []
         self.ping = Ping(self.addr, osname, relay = relay, source = source,
-                         tcp = tcp, http = http)
+                         tcp = tcp, http = http, keepalive = keepalive)
 
         return
 
@@ -123,6 +128,8 @@ class PingTarget:
             s.append(self.source)
         if self.http:
             s.append(self.http)
+        if self.keepalive:
+            s.append("keepalive")
         return ':'.join(s)
 
     def __eq__(self, other):
@@ -171,6 +178,10 @@ class PingTarget:
             # ping timeout
             return "X"
 
+        if res.reconnected:
+            # http keepalive: success, but had to reconnect
+            return "C"
+
         if res.rtt < RTT_SCALE * 1: return "▁"
         if res.rtt < RTT_SCALE * 2: return "▂"
         if res.rtt < RTT_SCALE * 3: return "▃"
@@ -203,7 +214,8 @@ SEPARATOR = Separator()
 class Ping:
 
     def __init__(self, addr, osname, timeout = 1.0,
-                 relay = None, source = None, tcp = None, http = None):
+                 relay = None, source = None, tcp = None, http = None,
+                 keepalive = False):
 
         self.addr = addr
         self.osname = osname
@@ -212,6 +224,17 @@ class Ping:
         self.timeout = timeout
         self.tcp = tcp
         self.http = http
+        self.keepalive = keepalive
+        self.httpconn = None # persistent connection for keepalive=yes
+        self.httpconnected = False # True after the first connection
+
+        if self.http and self.keepalive:
+            u = urlsplit(self.http)
+            if u.scheme not in ("http", "https") or not u.hostname:
+                raise RuntimeError("invalid URL '%s'" % self.http)
+            if self.source and not isipaddress(self.source):
+                raise RuntimeError("'source' must be an IP address "
+                                   "with keepalive=yes: '%s'" % self.source)
 
         self.ipversion = whichipversion(self.addr)
         if not self.ipversion:
@@ -229,6 +252,8 @@ class Ping:
 
         ## http-ping
         if self.http:
+            if self.keepalive:
+                return await asyncio.to_thread(self.send_http_keepalive_ping)
             return await self.async_send_http_ping()
 
         # Build 'ping' command arguments
@@ -393,6 +418,86 @@ class Ping:
             res.success = False
             res.errcode = PING_FAILED
 
+        return res
+
+    def open_http_conn(self, timeout):
+        u = urlsplit(self.http)
+        hostport = u.netloc.rpartition("@")[2] # strip userinfo
+        kwargs = { "timeout": timeout }
+        if self.source:
+            kwargs["source_address"] = (self.source, 0)
+
+        if u.scheme == "https":
+            conn = httpclient.HTTPSConnection(
+                hostport, context = ssl.create_default_context(), **kwargs)
+        else:
+            conn = httpclient.HTTPConnection(hostport, **kwargs)
+
+        conn.connect()
+        return conn
+
+    def close_http_conn(self):
+        if self.httpconn:
+            self.httpconn.close()
+        self.httpconn = None
+
+    def send_http_keepalive_ping(self):
+        # Reuse a persistent HTTP/1.1 connection (keepalive=yes).
+        # RTT is the time from sending the request until the whole
+        # response is received; connection setup (DNS, TCP, TLS) is
+        # not included. Any HTTP response (incl. 4xx/5xx) is success.
+        u = urlsplit(self.http)
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+
+        deadline = time.monotonic() + self.timeout
+        res = PingResult()
+        reconnected = False
+
+        for attempt in range(2):
+            reused = False
+            try:
+                if self.httpconn and self.httpconn.sock:
+                    reused = True
+                else:
+                    # first time, or the server closed the connection
+                    # (e.g. "Connection: close") at the last response.
+                    self.close_http_conn()
+                    self.httpconn = self.open_http_conn(
+                        max(deadline - time.monotonic(), 0.001))
+                    if self.httpconnected:
+                        reconnected = True
+                    self.httpconnected = True
+
+                self.httpconn.sock.settimeout(
+                    max(deadline - time.monotonic(), 0.001))
+                start = time.perf_counter()
+                self.httpconn.request("GET", path)
+                resp = self.httpconn.getresponse()
+                resp.read() # must drain the body to reuse the connection
+                rtt = (time.perf_counter() - start) * 1000.0
+            except (httpclient.RemoteDisconnected, ConnectionResetError,
+                    BrokenPipeError):
+                # the server may have closed an idle connection.
+                # retry once with a new connection.
+                self.close_http_conn()
+                if reused and attempt == 0:
+                    continue
+                break
+            except Exception:
+                self.close_http_conn()
+                break
+
+            res.success = True
+            res.errcode = PING_SUCCESS
+            res.rtt = rtt
+            res.ttl = -1
+            res.reconnected = reconnected
+            return res
+
+        res.success = False
+        res.errcode = PING_FAILED
         return res
 
     def sendSnmpPing(self):
@@ -755,7 +860,7 @@ class Deadman:
         newtargets = []
         self.targetlist = self.gettargetlist(self.configfile)
 
-        for name, addr, relay, source, tcp, http in self.targetlist:
+        for name, addr, relay, source, tcp, http, keepalive in self.targetlist:
             osname = relay.get('os', OSNAME)
 
             if re.fullmatch(r'-+', name):
@@ -763,7 +868,7 @@ class Deadman:
             else:
                 pt = PingTarget(name, addr, osname,
                                 relay = relay, source = source, tcp = tcp,
-                                http = http)
+                                http = http, keepalive = keepalive)
             idx = -1
             if pt in self.targets:
                 idx = self.targets.index(pt)
@@ -906,6 +1011,7 @@ class Deadman:
             source = None
             tcp = None
             http = None
+            keepalive = False
             relay = {}
             for s in ss:
                 key, value = s.split("=", 1)
@@ -919,8 +1025,11 @@ class Deadman:
                     tcp = value
                 elif key == "http":
                     http = value
+                elif key == "keepalive":
+                    keepalive = value.lower() in ("yes", "true", "on", "1")
 
-            targetlist.append([name, addr, relay, source, tcp, http])
+            targetlist.append([name, addr, relay, source, tcp, http,
+                               keepalive])
 
         configfile.close()
 
@@ -929,6 +1038,16 @@ class Deadman:
 
 
 # mics
+def isipaddress(addr):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, addr)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 def whichipversion(addr):
 
     try:
